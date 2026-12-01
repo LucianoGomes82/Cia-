@@ -1595,6 +1595,7 @@ Samsung A15 128GB R$799 ⚫ Preto | 🔵 Azul | 🟢 Verde" style="width:100%;pa
               <button id="vendas-shortcut-pending" class="btn btn-sm" onclick="toggleFiltroMsgsPendentes()" title="Mostrar apenas vendas com mensagens em aberto pra responder" style="font-size:10px;padding:4px 8px;background:rgba(245,158,11,.1);color:var(--amber);border:1px solid var(--amber);margin-left:6px">💬 Pendentes <span id="vendas-shortcut-pending-count" style="font-weight:700"></span></button>
               <!-- v126: atalho — vendas a caminho que ainda não receberam o aviso de lacre -->
               <button id="vendas-shortcut-lacre" class="btn btn-sm" onclick="toggleFiltroLacrePendente()" title="Vendas a caminho (já despachadas, ainda não entregues) que ainda não receberam o aviso de lacre de segurança" style="font-size:10px;padding:4px 8px;background:rgba(62,207,142,.1);color:var(--green);border:1px solid var(--green)">🛡️ Sem aviso de lacre <span id="vendas-shortcut-lacre-count" style="font-weight:700"></span></button>
+              <button class="btn btn-sm" onclick="verificarAvisosLacre(this)" title="Consulta no ML se os avisos de lacre enviados foram entregues ou bloqueados pela moderação. Os bloqueados voltam para o filtro." style="font-size:10px;padding:4px 8px">🔎 Conferir avisos</button>
             </div>
 
             <span id="vendas-filter-count" style="margin-left:auto;font-size:10px;color:var(--text3);font-style:italic"></span>
@@ -18072,8 +18073,10 @@ async function openVendaChat(orderId){
   const blockedBadge = venda._isBlockedState ? `<span style="background:rgba(239,68,68,.15);color:var(--red);font-size:10px;padding:2px 6px;border-radius:4px;margin-left:6px;font-weight:700">🚫 ${escapeHTML(venda._blockedUF || 'Bloqueado')}</span>` : '';
   const fakeBadge = venda._isFake ? `<span style="background:rgba(245,158,11,.15);color:var(--amber);font-size:10px;padding:2px 6px;border-radius:4px;margin-left:6px;font-weight:700">⚠ FAKE</span>` : '';
   // v125: mostra se o aviso de lacre já foi enviado nesta venda
-  const avisoLacreTs = getAvisoLacreEnviado(orderId);
-  const lacreBadge = avisoLacreTs ? `<span style="background:rgba(62,207,142,.12);color:var(--green);font-size:10px;padding:2px 6px;border-radius:4px;margin-left:6px;font-weight:700" title="Aviso de lacre de segurança já enviado">🛡️ Aviso enviado ${new Date(avisoLacreTs).toLocaleDateString('pt-BR', { day:'2-digit', month:'2-digit' })}</span>` : '';
+  const avisoLacre = getAvisoLacreInfo(orderId);
+  const lacreBadge = avisoLacre ? (avisoLacre.st === 'ok'
+    ? `<span style="background:rgba(62,207,142,.12);color:var(--green);font-size:10px;padding:2px 6px;border-radius:4px;margin-left:6px;font-weight:700" title="Aviso de lacre entregue ao comprador">🛡️ Aviso entregue ${new Date(avisoLacre.ts).toLocaleDateString('pt-BR', { day:'2-digit', month:'2-digit' })}</span>`
+    : `<span style="background:rgba(245,158,11,.12);color:var(--amber);font-size:10px;padding:2px 6px;border-radius:4px;margin-left:6px;font-weight:700" title="Aviso enviado, aguardando confirmação da moderação do ML">⏳ Aviso em análise</span>`) : '';
 
   modal.innerHTML = `<div style="background:var(--bg);border:1px solid var(--border);border-radius:12px;max-width:700px;width:100%;max-height:90vh;display:flex;flex-direction:column">
     <!-- Cabeçalho -->
@@ -18185,16 +18188,25 @@ async function loadVendaChatMessages(orderId){
       const align = fromMe ? 'flex-end' : 'flex-start';
       const labelColor = fromMe ? 'var(--blue)' : 'var(--text2)';
       const author = fromMe ? '🙋 Você (vendedor)' : '👤 Comprador';
+      // v127: mostra quando o ML bloqueou a mensagem na moderação
+      const bloqueada = fromMe && _msgBloqueadaML(m);
+      const modReason = m.message_moderation?.reason ? ` (${escapeHTML(String(m.message_moderation.reason))})` : '';
+      const modTag = bloqueada
+        ? `<div style="font-size:10px;color:var(--red);font-weight:700;margin-top:4px">❌ Não entregue: bloqueada pela moderação do ML${modReason}</div>`
+        : (fromMe && String(m.message_moderation?.status || '').toLowerCase() === 'pending' ? `<div style="font-size:10px;color:var(--amber);margin-top:4px">⏳ Em análise pelo ML</div>` : '');
       return `<div style="display:flex;justify-content:${align};margin-bottom:10px">
         <div style="max-width:75%;background:${bg};border:1px solid ${border};border-radius:10px;padding:8px 12px">
           <div style="font-size:10px;color:${labelColor};font-weight:700;margin-bottom:3px">${author}</div>
           <div style="font-size:13px;line-height:1.4;white-space:pre-wrap;word-break:break-word">${escapeHTML(txt)}</div>
+          ${modTag}
           <div style="font-size:9px;color:var(--text3);margin-top:4px;text-align:right">${tsFmt}</div>
         </div>
       </div>`;
     }).join('');
 
     container.innerHTML = bubbles;
+    // v127: confirma/remove o controle do aviso de lacre com base na moderação real
+    try { sincronizarAvisoLacre(orderId, msgs); } catch {}
     // Scroll pro fim
     container.scrollTop = container.scrollHeight;
   } catch(e){
@@ -18368,24 +18380,16 @@ const MENSAGEM_TEMPLATES = [
   // registrar pelos canais da compra; (3) não prometer resultado antes da análise.
   // Tem várias variantes pra não repetir texto idêntico entre vendas
   // (evita moderação de "mensagem automática").
+  // v127: o texto deixou de ser uma lista fixa. É montado por gerarAvisoLacre()
+  // a partir de blocos (milhares de combinações). Motivo: o ML bloqueou envios
+  // como "mensagem automática e com informação já compartilhada" — título do
+  // anúncio, status de envio e estrutura idêntica entre vendas. O gerador não
+  // usa título do produto nem status de envio.
   {
     id: 'aviso_lacre',
     icon: '🛡️',
     label: 'Aviso de lacre (pacote violado)',
-    variants: [
-      'Oi {nome}! Seu {produto} foi enviado com lacre de segurança. Se, na entrega, a embalagem estiver aberta, violada ou visivelmente danificada, você pode recusar o recebimento. Nesse caso, registre a ocorrência pelos canais da compra e nos avise por aqui para que a situação seja analisada.',
-      'Olá {nome}, tudo bem? Seu pedido saiu daqui com lacre de segurança. Ao receber, confira a embalagem: se ela estiver aberta, violada ou visivelmente danificada, pode recusar a entrega. Depois, acompanhe pelos canais da própria compra e nos avise nesta conversa para analisarmos a ocorrência.',
-      'Oi {nome}! Um aviso: enviamos seu {produto} com lacre de segurança. Caso o pacote chegue aberto, violado ou visivelmente danificado, a orientação é recusar o recebimento, registrar a ocorrência pelos canais disponíveis na compra e nos avisar por aqui para que o caso seja analisado.',
-      'Oi {nome}, tudo certo? Seu {produto} já está a caminho, embalado com lacre de segurança. Se ao receber o pacote estiver aberto, violado ou visivelmente danificado, você pode recusar a entrega. Depois é só registrar pelos canais da compra e nos chamar aqui para analisarmos.',
-      'Olá {nome}! Passando para avisar que seu pedido foi lacrado antes do envio. Caso a embalagem chegue aberta, rasgada ou com sinais de violação, você pode recusar o recebimento na hora. Registre a ocorrência pelos canais da compra e nos avise nesta conversa.',
-      'Oi {nome}! Cuidamos do seu {produto} com lacre de segurança. Um pedido: confira o pacote no momento da entrega. Se ele estiver aberto, violado ou visivelmente danificado, pode recusar, registrar a ocorrência pelos canais da compra e nos avisar por aqui.',
-      'Olá {nome}, tudo bem? Seu pacote saiu lacrado. Se, na entrega, perceber que ele foi aberto, violado ou está visivelmente danificado, a orientação é recusar o recebimento. Em seguida, registre pelos canais disponíveis na compra e nos mande uma mensagem aqui para análise.',
-      'Oi {nome}! Seu {produto} está a caminho com lacre de segurança. Se o pacote chegar com o lacre rompido, aberto ou visivelmente danificado, você pode recusar a entrega. Nesse caso, registre a ocorrência pela própria compra e nos avise aqui para que seja analisada.',
-      'Olá {nome}! Uma dica rápida para a entrega: seu pedido foi enviado lacrado. Se a embalagem estiver aberta, violada ou visivelmente danificada quando chegar, você pode recusar o recebimento, registrar pelos canais da compra e nos contar aqui para analisarmos.',
-      'Oi {nome}, tudo bem? Embalamos seu {produto} com lacre de segurança. Ao receber, dê uma olhada na embalagem: se houver sinais visíveis de abertura, violação ou dano, pode recusar a entrega, registrar a ocorrência pelos canais da compra e nos avisar nesta conversa.',
-      'Olá {nome}! Seu pedido já foi despachado com lacre de segurança. Caso o pacote seja entregue aberto, violado ou visivelmente danificado, você pode recusar o recebimento. Depois, registre pelos canais disponíveis na compra e nos avise por aqui para a análise do caso.',
-      'Oi {nome}! Para sua segurança, seu {produto} foi lacrado antes de sair. Se no recebimento a embalagem estiver aberta, violada ou visivelmente danificada, recuse a entrega, registre a ocorrência pelos canais da compra e nos envie uma mensagem aqui para analisarmos.',
-    ],
+    generator: 'lacre',
   },
 ];
 
@@ -18393,6 +18397,7 @@ const MENSAGEM_TEMPLATES = [
 // variante por venda (determinístico pelo id + quantos avisos já foram
 // enviados), pra vendas diferentes não receberem o mesmo texto.
 function getTemplateText(tpl, venda){
+  if(tpl.generator === 'lacre') return gerarAvisoLacre();
   if(!Array.isArray(tpl.variants) || !tpl.variants.length) return tpl.text;
   const id = String(venda?.pack_id || venda?.id || '');
   let h = 0;
@@ -18401,19 +18406,158 @@ function getTemplateText(tpl, venda){
   return tpl.variants[(h + enviados) % tpl.variants.length];
 }
 
+// v127: blocos do aviso de lacre. Regras combinadas com o suporte ML
+// (09/11/2026): recusa só com problema VISÍVEL na entrega, registrar pelos
+// canais da compra, avisar o vendedor, sem prometer resultado.
+// NÃO incluir título do produto nem status de envio (o ML já mostra isso ao
+// comprador e bloqueia como "informação já compartilhada").
+const _LACRE_BLOCOS = {
+  saudacaoNome: ['Oi, {nome}!', 'Olá, {nome}!', 'Oi {nome}, tudo bem?', 'Olá {nome}, como vai?', '{nome}, tudo certo?', 'Oi {nome}, {periodo}!'],
+  saudacao:     ['Oi!', 'Olá!', 'Oi, tudo bem?', 'Olá, tudo certo?', 'Oi, {periodo}!'],
+  abertura: [
+    'Seu pedido foi embalado com lacre de segurança.',
+    'Fechamos sua embalagem com lacre de segurança.',
+    'Seu pacote saiu daqui lacrado.',
+    'Usamos lacre de segurança na sua embalagem.',
+    'Sua compra foi lacrada com cuidado antes de sair.',
+    'Colocamos um lacre de segurança no seu pacote.',
+  ],
+  // v129: critério de peso SEM número fixo — os pacotes pesam ~500 g, então um
+  // limite de 500 g geraria recusa de entregas corretas. Usa "muito leve, como se
+  // estivesse vazio" (sinal de conteúdo retirado). Obs.: o suporte ML validou só
+  // "problema visível"; o critério de peso ainda aguarda confirmação deles.
+  condicao: [
+    'Se, na entrega, a embalagem estiver aberta, violada, danificada ou muito leve, como se estivesse vazia,',
+    'Caso o pacote chegue aberto, danificado ou leve demais, como se não tivesse nada dentro,',
+    'Se notar sinais de abertura ou se o pacote estiver bem mais leve que o normal, parecendo vazio,',
+    'Se o lacre estiver rompido, a caixa danificada ou o pacote leve a ponto de parecer vazio,',
+    'Se a embalagem parecer aberta ou estiver tão leve que pareça vazia na hora da entrega,',
+  ],
+  acao: ['você pode recusar o recebimento', 'pode recusar a entrega', 'a orientação é recusar o recebimento', 'recomendamos recusar o pacote'],
+  registro: [
+    'e registrar a ocorrência pelos canais da compra.',
+    'e registrar o ocorrido pelos canais disponíveis na compra.',
+    'e fazer o registro pelos canais da própria compra.',
+  ],
+  fechamento: [
+    'Depois, nos avise aqui para analisarmos.',
+    'Em seguida, conte pra gente por aqui para o caso ser analisado.',
+    'E nos chame nesta conversa para acompanharmos a análise.',
+    'Depois é só nos avisar por aqui que verificamos.',
+    'Nos avise também por esta conversa, para a situação ser analisada.',
+  ],
+};
+function _pick(arr){ return arr[Math.floor(Math.random() * arr.length)]; }
+function _periodoDoDia(){
+  const h = new Date().getHours();
+  return h < 12 ? 'bom dia' : (h < 18 ? 'boa tarde' : 'boa noite');
+}
+// Gera um aviso novo a cada chamada (texto com {nome}; fillTemplate preenche)
+function gerarAvisoLacre(){
+  const B = _LACRE_BLOCOS;
+  return [
+    '{saudacao}',
+    _pick(B.abertura),
+    `${_pick(B.condicao)} ${_pick(B.acao)} ${_pick(B.registro)}`,
+    _pick(B.fechamento),
+  ].join(' ');
+}
+
+// v127: primeiro nome "de verdade" do comprador (ou vazio).
+// Evita nickname concatenado do ML (ex: "EDILENEJESUSFIALHO").
+function primeiroNomeComprador(venda){
+  const cands = [venda?.buyer?.namePerson, venda?.buyer?.nameEnt, venda?.receiver?.name, venda?.buyer?.firstName];
+  for(const c of cands){
+    const raw = String(c || '').trim();
+    if(!raw) continue;
+    const first = raw.split(/\s+/)[0];
+    if(!/^[A-Za-zÀ-ÿ'-]{2,20}$/.test(first)) continue;
+    if(first === first.toUpperCase() && first.length > 12 && !/\s/.test(raw)) continue; // nickname colado
+    return first.charAt(0).toUpperCase() + first.slice(1).toLowerCase();
+  }
+  return '';
+}
+
 // v125: controle de quais vendas já receberam o aviso de lacre
+// v127: valor virou { ts, st } — st: 'pending' (aguardando moderação ML),
+// 'ok' (entregue ao comprador). Bloqueada pelo ML = removida do controle.
 function _loadAvisosLacre(){
   try { return JSON.parse(localStorage.getItem('cia_aviso_lacre') || '{}') || {}; }
   catch { return {}; }
 }
+function getAvisoLacreInfo(orderId){
+  const v = _loadAvisosLacre()[String(orderId)];
+  if(!v) return null;
+  return typeof v === 'number' ? { ts: v, st: 'pending' } : v;
+}
 function getAvisoLacreEnviado(orderId){
-  return _loadAvisosLacre()[String(orderId)] || null;
+  return getAvisoLacreInfo(orderId)?.ts || null;
+}
+function _salvarAvisosLacre(m){
+  try { localStorage.setItem('cia_aviso_lacre', JSON.stringify(m)); } catch {}
+}
+const _LACRE_RX = /\blacr(?:e|ad[oa])\b/i;
+function _msgBloqueadaML(m){
+  const st = String(m?.message_moderation?.status || '').toLowerCase();
+  return st === 'rejected' || st === 'blocked' || String(m?.status || '').toLowerCase() === 'rejected';
+}
+// v127: atualiza o controle do aviso a partir das mensagens reais da conversa
+// Retorna 'ok' | 'pending' | 'bloqueado' | null (sem aviso na conversa)
+function sincronizarAvisoLacre(orderId, msgs){
+  const myId = String(cfg.sellerId);
+  const avisos = (msgs || []).filter(m => String(m.from?.user_id) === myId && _LACRE_RX.test(extractMessageText(m) || ''));
+  if(!avisos.length) return null;
+  const algumOk = avisos.some(m => !_msgBloqueadaML(m) && !['pending'].includes(String(m.message_moderation?.status || '').toLowerCase()));
+  const algumPend = avisos.some(m => String(m.message_moderation?.status || '').toLowerCase() === 'pending');
+  const map = _loadAvisosLacre();
+  const id = String(orderId);
+  let res;
+  if(algumOk){
+    const ts = map[id] ? (typeof map[id] === 'number' ? map[id] : map[id].ts) : Date.now();
+    map[id] = { ts, st: 'ok' }; res = 'ok';
+  } else if(algumPend){
+    const ts = map[id] ? (typeof map[id] === 'number' ? map[id] : map[id].ts) : Date.now();
+    map[id] = { ts, st: 'pending' }; res = 'pending';
+  } else {
+    delete map[id]; res = 'bloqueado';   // todos bloqueados → volta pro filtro
+  }
+  _salvarAvisosLacre(map);
+  return res;
 }
 function _marcarAvisoLacreSeAplicavel(orderId, text){
-  if(!/\blacr(?:e|ad[oa])\b/i.test(String(text || ''))) return;  // v126: cobre 'lacre' e 'lacrado'
+  if(!_LACRE_RX.test(String(text || ''))) return;  // cobre 'lacre' e 'lacrado'
   const m = _loadAvisosLacre();
-  m[String(orderId)] = Date.now();
-  try { localStorage.setItem('cia_aviso_lacre', JSON.stringify(m)); } catch {}
+  m[String(orderId)] = { ts: Date.now(), st: 'pending' };  // v127: confirmado depois pela moderação
+  _salvarAvisosLacre(m);
+}
+
+// v127: confere no ML quais avisos foram entregues e quais foram bloqueados.
+// Bloqueados saem do controle e voltam pro filtro "Sem aviso de lacre".
+async function verificarAvisosLacre(btn){
+  const map = _loadAvisosLacre();
+  const ids = Object.keys(map).filter(id => (typeof map[id] === 'number') || map[id].st !== 'ok');
+  if(!ids.length){ showToast('Nenhum aviso pendente de conferência'); return; }
+  const dataset = [...(vendasDataFull || []), ...(vendasData || [])];
+  const orig = btn ? btn.textContent : '';
+  const tot = { ok: 0, pending: 0, bloqueado: 0, semMsg: 0, erro: 0 };
+  for(let i = 0; i < ids.length; i++){
+    if(btn){ btn.disabled = true; btn.textContent = `⏳ ${i + 1}/${ids.length}`; }
+    const id = ids[i];
+    const venda = dataset.find(v => String(v.id) === id);
+    const packId = venda?.pack_id || venda?.packId || id;
+    try {
+      const r = await proxyFetch(`/messages/packs/${packId}/sellers/${cfg.sellerId}?tag=post_sale&limit=50`);
+      if(!r.ok){ tot.erro++; continue; }
+      const data = await r.json();
+      const res = sincronizarAvisoLacre(id, data.messages || []);
+      if(res) tot[res]++;
+      else { const m2 = _loadAvisosLacre(); delete m2[id]; _salvarAvisosLacre(m2); tot.semMsg++; }
+    } catch { tot.erro++; }
+    await new Promise(res => setTimeout(res, 350));  // não martelar a API
+  }
+  if(btn){ btn.disabled = false; btn.textContent = orig; }
+  renderVendas();
+  alert(`🔎 Conferência dos avisos de lacre\n\n✓ Entregues ao comprador: ${tot.ok}\n⏳ Ainda em análise pelo ML: ${tot.pending}\n❌ Bloqueados pelo ML: ${tot.bloqueado}${tot.semMsg ? `\n⚪ Sem aviso na conversa: ${tot.semMsg}` : ''}${tot.erro ? `\n⚠ Erro ao consultar: ${tot.erro}` : ''}\n\nOs bloqueados e os sem aviso voltaram para o filtro "🛡️ Sem aviso de lacre".`);
 }
 
 // v125: atalho do chat — insere o aviso de lacre no campo de resposta
@@ -18426,18 +18570,39 @@ function inserirAvisoLacre(orderId){
     const quando = new Date(ja).toLocaleString('pt-BR', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' });
     if(!confirm(`O aviso de lacre já foi enviado para esta venda em ${quando}.\n\nInserir de novo mesmo assim?`)) return;
   }
+  // v127: ritmo — vários avisos em sequência parecem disparo automático
+  const tsList = Object.values(_loadAvisosLacre()).map(x => typeof x === 'number' ? x : x.ts).sort((a, b) => b - a);
+  const agora = Date.now();
+  const minDesdeUltimo = tsList.length ? (agora - tsList[0]) / 60000 : Infinity;
+  const naUltimaHora = tsList.filter(t => agora - t < 3600000).length;
+  if(minDesdeUltimo < 3 || naUltimaHora >= 10){
+    const msg = minDesdeUltimo < 3
+      ? `O último aviso foi há menos de ${Math.max(1, Math.ceil(minDesdeUltimo))} min.`
+      : `Já foram ${naUltimaHora} avisos na última hora.`;
+    if(!confirm(`⚠ ${msg}\n\nEnviar muitos avisos em sequência aumenta a chance de o ML bloquear como mensagem automática. O ideal é espaçar uns minutos entre um e outro.\n\nInserir mesmo assim?`)) return;
+  }
   const tpl = MENSAGEM_TEMPLATES.find(t => t.id === 'aviso_lacre');
-  aplicarSugestao(orderId, fillTemplate(getTemplateText(tpl, venda), venda));
+  // v129: garante o limite de 350 chars do motivo OTHER (nomes longos)
+  let txt = fillTemplate(getTemplateText(tpl, venda), venda);
+  for(let k = 0; k < 20 && txt.length > 340; k++) txt = fillTemplate(getTemplateText(tpl, venda), venda);
+  aplicarSugestao(orderId, txt);
 }
 
 // Aplica variáveis do template ao texto. Faltou nome? Usa "tudo bem".
 function fillTemplate(text, venda){
-  const nome = venda.buyer?.firstName?.trim() || '';
+  const nome = primeiroNomeComprador(venda);  // v127
   const produto = (venda.firstItem?.title || venda.items?.[0]?.item?.title || 'seu pedido').slice(0, 50);
   const vendaId = venda.pack_id || venda.id || '';
 
+  // v127: {saudacao} (usado pelo aviso de lacre) escolhe com/sem nome
+  if(text.includes('{saudacao}')){
+    text = text.replace('{saudacao}', _pick(nome ? _LACRE_BLOCOS.saudacaoNome : _LACRE_BLOCOS.saudacao));
+  }
+  text = text.replace(/\{periodo\}/g, _periodoDoDia());
+  // v127: sem nome real, remove o {nome} em vez de virar "Oi tudo bem!"
+  if(!nome) text = text.replace(/\s*\{nome\}/g, '').replace(/^[\s,!]+/, '').replace(/^([a-zà-ú])/, c => c.toUpperCase());
   return text
-    .replace(/\{nome\}/g, nome || 'tudo bem')
+    .replace(/\{nome\}/g, nome)
     .replace(/\{produto\}/g, produto)
     .replace(/\{venda_id\}/g, String(vendaId));
 }
@@ -18632,6 +18797,28 @@ async function sendActionGuideTemplate(orderId, optionId, btn){
   }
 }
 
+// v130: descobre o id do comprador. Vendas vindas do XLSX não têm buyer.id;
+// procura a mesma venda nos dados da API e, se faltar, consulta /orders/{id}.
+// Guarda o id achado na venda pra não consultar de novo.
+async function resolverBuyerId(orderId, venda){
+  const id = String(orderId);
+  const cands = [venda, ...(vendasData || []).filter(v => String(v.id) === id), ...(vendasDataFull || []).filter(v => String(v.id) === id)];
+  let buyerId = cands.map(v => v?.buyer?.id).find(Boolean) || null;
+  if(!buyerId){
+    try {
+      const r = await proxyFetch(`/orders/${encodeURIComponent(id)}`);
+      if(r.ok){
+        const order = await r.json();
+        buyerId = order?.buyer?.id || null;
+      }
+    } catch {}
+  }
+  if(buyerId){
+    for(const v of cands){ if(v){ v.buyer = v.buyer || {}; if(!v.buyer.id) v.buyer.id = buyerId; } }
+  }
+  return buyerId;
+}
+
 async function sendVendaChatReply(orderId, btn){
   const ta = document.getElementById('chat-reply');
   if(!ta) return;
@@ -18661,16 +18848,15 @@ async function sendVendaChatReply(orderId, btn){
 
   const packId = venda.pack_id || venda.packId || orderId;
   const sellerId = cfg.sellerId;
-  const buyerId = venda.buyer?.id;
-
-  if(!buyerId){
-    alert('Não consegui identificar o comprador desta venda. Não é possível enviar mensagem.');
-    return;
-  }
 
   btn.disabled = true;
   const origText = btn.textContent;
   btn.textContent = '⏳ Enviando...';
+
+  // v130: vendas importadas do XLSX não trazem buyer.id (só as da API trazem).
+  // Busca nos dados da API e, se faltar, consulta o pedido no ML.
+  // Se mesmo assim não achar, envia direto pelo motivo OTHER (não precisa do id).
+  const buyerId = await resolverBuyerId(orderId, venda);
 
   // ── Helper interno: envia via action_guide com option_id=OTHER ──
   // Esse é o fluxo que o ML exige quando o vendedor inicia conversa em ME2.
@@ -18693,7 +18879,13 @@ async function sendVendaChatReply(orderId, btn){
   try {
     // 1ª tentativa: endpoint direto (funciona quando o comprador já iniciou a conversa)
     let usedFallback = false;
-    const r = await proxyFetch(`/messages/packs/${packId}/sellers/${sellerId}?tag=post_sale`, {
+    if(!buyerId){
+      // v130: sem id do comprador → vai direto pelo motivo OTHER
+      btn.textContent = '⏳ Usando motivo...';
+      await sendViaActionGuideOther();
+      usedFallback = true;
+    }
+    const r = buyerId ? await proxyFetch(`/messages/packs/${packId}/sellers/${sellerId}?tag=post_sale`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -18701,9 +18893,9 @@ async function sendVendaChatReply(orderId, btn){
         to:   { user_id: buyerId },
         text: text,
       }),
-    });
+    }) : null;
 
-    if(!r.ok){
+    if(r && !r.ok){
       const errBody = await r.text();
       // Detecta bloqueio típico de ME2 (vendedor iniciando conversa) → fallback automático
       if(r.status === 403 && /blocked_by_conversation_initiated_by_seller/i.test(errBody)){
