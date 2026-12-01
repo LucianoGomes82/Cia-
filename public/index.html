@@ -18053,8 +18053,7 @@ async function openVendaChat(orderId){
   }
 
   // Encontra a venda no dataset
-  const dataset = vendasDataFull || vendasData;
-  const venda = dataset.find(v => String(v.id) === String(orderId));
+  const venda = _acharVenda(orderId);  // v131: procura na planilha E na API
   if(!venda){
     alert(`Venda ${orderId} não encontrada.`);
     return;
@@ -18147,8 +18146,7 @@ function extractMessageText(m){
 }
 
 async function loadVendaChatMessages(orderId){
-  const dataset = vendasDataFull || vendasData;
-  const venda = dataset.find(v => String(v.id) === String(orderId));
+  const venda = _acharVenda(orderId);  // v131: procura na planilha E na API
   if(!venda) return;
 
   const packId = venda.pack_id || venda.packId || orderId;
@@ -18562,8 +18560,7 @@ async function verificarAvisosLacre(btn){
 
 // v125: atalho do chat — insere o aviso de lacre no campo de resposta
 function inserirAvisoLacre(orderId){
-  const dataset = vendasDataFull || vendasData;
-  const venda = dataset.find(v => String(v.id) === String(orderId));
+  const venda = _acharVenda(orderId);  // v131: procura na planilha E na API
   if(!venda) return;
   const ja = getAvisoLacreEnviado(orderId);
   if(ja){
@@ -18609,8 +18606,7 @@ function fillTemplate(text, venda){
 
 // Abre menu de sugestões e insere texto escolhido no campo
 function openMensagemSugestoes(orderId){
-  const dataset = vendasDataFull || vendasData;
-  const venda = dataset.find(v => String(v.id) === String(orderId));
+  const venda = _acharVenda(orderId);  // v131: procura na planilha E na API
   if(!venda) return;
 
   // Remove menu anterior se houver
@@ -18677,7 +18673,7 @@ function humanizeMLBlockReason(detail){
   if(d.includes('blocked_by_payment'))
     return 'Pagamento ainda não foi confirmado. Aguarde alguns minutos.';
   if(d.includes('blocked_by_time'))
-    return 'Já passou de 30 dias desde a última mensagem. Só o comprador pode reabrir a conversa.';
+    return 'O Mercado Livre bloqueou a conversa por prazo (blocked_by_time). Pode ser 30 dias sem mensagens ou, nas conversas intermediadas pelo agente de IA do ML, prazo de resposta esgotado. Só o comprador pode reabrir.';
   if(d.includes('blocked_by_buyer'))
     return 'O comprador bloqueou o recebimento de mensagens.';
   if(d.includes('blocked_by_cancelled_order') || d.includes('blocked_by_cancelled'))
@@ -18695,8 +18691,7 @@ function humanizeMLBlockReason(detail){
 
 // Carrega motivos pré-definidos do ML (action_guide) e renderiza botões de template
 async function loadActionGuideOptions(orderId){
-  const dataset = vendasDataFull || vendasData;
-  const venda = dataset.find(v => String(v.id) === String(orderId));
+  const venda = _acharVenda(orderId);  // v131: procura na planilha E na API
   if(!venda) return;
   const packId = venda.pack_id || venda.packId || orderId;
 
@@ -18740,8 +18735,7 @@ async function loadActionGuideOptions(orderId){
 // REQUEST_VARIANTS, REQUEST_BILLING_INFO, DELIVERY_PROMISE → template fixo, ignora text
 // OTHER, SEND_INVOICE_LINK → usa o texto do campo
 async function sendActionGuideTemplate(orderId, optionId, btn){
-  const dataset = vendasDataFull || vendasData;
-  const venda = dataset.find(v => String(v.id) === String(orderId));
+  const venda = _acharVenda(orderId);  // v131: procura na planilha E na API
   if(!venda) return;
   const packId = venda.pack_id || venda.packId || orderId;
 
@@ -18797,6 +18791,16 @@ async function sendActionGuideTemplate(orderId, optionId, btn){
   }
 }
 
+// v131: acha a venda nos dois conjuntos (planilha XLSX e API).
+// Antes usava só vendasDataFull quando havia planilha carregada — se a venda
+// não estava na planilha, as ações de chat paravam sem aviso.
+function _acharVenda(orderId){
+  const id = String(orderId);
+  return (vendasDataFull || []).find(v => String(v.id) === id)
+      || (vendasData || []).find(v => String(v.id) === id)
+      || null;
+}
+
 // v130: descobre o id do comprador. Vendas vindas do XLSX não têm buyer.id;
 // procura a mesma venda nos dados da API e, se faltar, consulta /orders/{id}.
 // Guarda o id achado na venda pra não consultar de novo.
@@ -18842,8 +18846,7 @@ async function sendVendaChatReply(orderId, btn){
     if(!confirm(`⚠ Avisos detectados:\n\n${list}\n\nEnviar mesmo assim?`)) return;
   }
 
-  const dataset = vendasDataFull || vendasData;
-  const venda = dataset.find(v => String(v.id) === String(orderId));
+  const venda = _acharVenda(orderId);  // v131: procura na planilha E na API
   if(!venda) return;
 
   const packId = venda.pack_id || venda.packId || orderId;
@@ -18877,20 +18880,43 @@ async function sendVendaChatReply(orderId, btn){
   };
 
   try {
-    // 1ª tentativa: endpoint direto (funciona quando o comprador já iniciou a conversa)
+    // v131: lê a conversa antes de enviar.
+    // Desde 02/02/2026 o ML intermedeia conversas no Brasil com um agente de IA:
+    // o "from" das mensagens recebidas é o ID do agente, e a resposta deve ir
+    // PARA ELE (não pro ID real do comprador). Então respondemos a quem escreveu
+    // por último. Se ninguém escreveu ainda, o vendedor está iniciando a
+    // conversa → caminho correto é o motivo OTHER (action_guide).
+    let destinatarioId = null;
+    let compradorJaEscreveu = false;
+    try {
+      const rc = await proxyFetch(`/messages/packs/${packId}/sellers/${sellerId}?tag=post_sale&limit=50`);
+      if(rc.ok){
+        const dc = await rc.json();
+        const recebidas = (dc.messages || [])
+          .filter(m => String(m.from?.user_id) !== String(sellerId))
+          .sort((a, b) => String(b.message_date?.created || '').localeCompare(String(a.message_date?.created || '')));
+        if(recebidas.length){
+          compradorJaEscreveu = true;
+          destinatarioId = recebidas[0].from?.user_id || null;
+        }
+      }
+    } catch {}
+
+    // 1ª tentativa: endpoint direto (só quando o comprador já escreveu)
     let usedFallback = false;
-    if(!buyerId){
+    const destino = destinatarioId || buyerId;
+    if(!compradorJaEscreveu || !destino){
       // v130: sem id do comprador → vai direto pelo motivo OTHER
       btn.textContent = '⏳ Usando motivo...';
       await sendViaActionGuideOther();
       usedFallback = true;
     }
-    const r = buyerId ? await proxyFetch(`/messages/packs/${packId}/sellers/${sellerId}?tag=post_sale`, {
+    const r = (!usedFallback && destino) ? await proxyFetch(`/messages/packs/${packId}/sellers/${sellerId}?tag=post_sale`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         from: { user_id: sellerId },
-        to:   { user_id: buyerId },
+        to:   { user_id: destino },  // v131: agente do ML ou comprador (quem escreveu por último)
         text: text,
       }),
     }) : null;
@@ -18898,7 +18924,9 @@ async function sendVendaChatReply(orderId, btn){
     if(r && !r.ok){
       const errBody = await r.text();
       // Detecta bloqueio típico de ME2 (vendedor iniciando conversa) → fallback automático
-      if(r.status === 403 && /blocked_by_conversation_initiated_by_seller/i.test(errBody)){
+      // v131: também tenta o motivo OTHER em blocked_by_time (o ML pode devolver
+      // esse motivo quando a conversa direta não está disponível)
+      if(r.status === 403 && /blocked_by_conversation_initiated_by_seller|blocked_by_time/i.test(errBody)){
         btn.textContent = '⏳ Usando motivo...';
         await sendViaActionGuideOther();
         usedFallback = true;
@@ -18935,8 +18963,7 @@ async function sendVendaChatReply(orderId, btn){
 }
 
 async function markVendaChatRead(orderId, silent = false){
-  const dataset = vendasDataFull || vendasData;
-  const venda = dataset.find(v => String(v.id) === String(orderId));
+  const venda = _acharVenda(orderId);  // v131: procura na planilha E na API
   if(!venda) return;
 
   const packId = venda.pack_id || venda.packId || orderId;
